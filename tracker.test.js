@@ -40,11 +40,11 @@ function browser(initial = start) {
     };
     const code = source.replace(/\}\)\(\);\s*$/, 'window.inspect = { readDb, resetUsage, renderDay }; })();');
     new Function('Date', 'GM', 'window', 'document', 'location', 'setInterval', 'sessionStorage', code)(
-      Clock, GM, win, doc, new URL(url || 'https://' + host + '/secret?private=yes'),
+      Clock, { ...GM, registerMenuCommand: listen }, win, doc, new URL(url || 'https://' + host + '/secret?private=yes'),
       fn => listen('heartbeat', fn), session,
     );
     return {
-      ...win.inspect, storage, target, handlers,
+      ...win.inspect, storage, target, handlers, win,
       async fire(event) {
         if (event === 'focus' || event === 'blur') focus = event === 'focus';
         if (event === 'hidden' || event === 'visible') {
@@ -59,6 +59,26 @@ function browser(initial = start) {
   }
   return { tab, store, advance: seconds => { time += seconds * 1000; } };
 }
+
+test('Configure tracked sites keeps rules separate in a single-line prompt', async () => {
+  const b = browser();
+  const { win, handlers } = b.tab('untracked.test');
+  b.store.set(config, { rules: ['news.test = HN', '*.example.test'] });
+  const defaults = [];
+  win.prompt = (_, value) => {
+    defaults.push(value);
+    return value.replace(/[\r\n]/g, '');
+  };
+  win.alert = () => {};
+  await handlers['Configure tracked sites']();
+  await handlers['Configure tracked sites']();
+  const expected = 'news.test = HN, *.example.test';
+  assert.deepEqual(defaults, [expected, expected]);
+  assert.deepEqual(b.store.get(config).rules, [
+    { pattern: 'news.test', label: 'HN' },
+    { pattern: '*.example.test', label: '' },
+  ]);
+});
 
 test('concurrent tabs retain sessions and merge overlaps once at both levels', async () => {
   const b = browser();

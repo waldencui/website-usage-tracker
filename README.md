@@ -25,12 +25,10 @@ Use your userscript manager menu:
 - `Track this site` to add the current hostname
 - `Configure tracked sites` to edit the full stored list
 
-Rules can be separated by commas or new lines:
+Separate rules with commas in the single-line prompt.
 
-```js
-app.posthog.com = PostHog
-*.reddit.com
-https://github.com/your-org
+```text
+app.posthog.com = PostHog, *.reddit.com, https://github.com/your-org
 ```
 
 Use `pattern = Label` when you want a dashboard label instead of the default hostname or domain.

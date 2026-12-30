@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Website Usage Tracker
 // @namespace    local.website-usage-tracker
-// @version      2.0.0
+// @version      2.0.1
 // @description  Track daily sessions, opening times, per-session duration, and total time for configured websites.
 // @author       local
 // @match        *://*/*
@@ -242,7 +242,7 @@
     const config = await readTrackingConfig();
     const input = window.prompt(
       [
-        'Tracked sites, separated by commas or new lines.',
+        'Separate tracked sites with commas.',
         'Use "pattern = Label" to set a dashboard label.',
         'Examples: app.posthog.com = PostHog, *.reddit.com',
       ].join('\n'),
@@ -626,7 +626,7 @@
   function serializeTrackingConfig(config) {
     return normalizeTrackingConfig(config)
       .rules.map((rule) => (rule.label ? `${rule.pattern} = ${rule.label}` : rule.pattern))
-      .join('\n');
+      .join(', ');
   }
 
   function getMatchedTrackingRule(config) {
