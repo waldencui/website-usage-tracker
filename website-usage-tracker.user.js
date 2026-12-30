@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Website Usage Tracker
 // @namespace    local.website-usage-tracker
-// @version      1.1.0
+// @version      2.0.0
 // @description  Track daily sessions, opening times, per-session duration, and total time for configured websites.
 // @author       local
 // @match        *://*/*
 // @run-at       document-start
+// @grant        GM.listValues
+// @grant        GM_listValues
 // @grant        GM.getValue
 // @grant        GM.setValue
 // @grant        GM.deleteValue
@@ -22,11 +24,12 @@
   const SETTINGS = {
     storageKey: 'websiteUsageTracker.v1',
     configKey: 'websiteUsageTracker.config.v1',
-    tabSessionKey: 'websiteUsageTracker.activeVisit.v1',
+    tabSessionKey: 'websiteUsageTracker.handoff.v2',
     heartbeatMs: 15_000,
     idleAfterMs: 5 * 60_000,
     resumeWithinMs: 2 * 60_000,
-    dashboardHash: '#website-usage-tracker',
+    visitPrefix: 'websiteUsageTracker.visit.v2.',
+    resetKey: 'websiteUsageTracker.resets.v2',
   };
 
   const now = () => Date.now();
@@ -40,227 +43,169 @@
     rules: [],
   };
 
+  if (window.top !== window.self) return;
+
   let currentVisit = null;
   let started = false;
-  let finalized = false;
-  let visibleSince = document.visibilityState === 'visible' ? now() : null;
-  let activeMs = 0;
-  let lastActivityAt = now();
-  let lastRecordedUrl = location.href;
+  let suspended = false;
+  let activeSince = null;
+  let lastActivityAt = 0;
+  let pending = Promise.resolve();
+  const writerId = createVisitId();
+  let dirty = false;
 
   registerMenuCommands();
-  maybeOpenDashboardFromHash();
-  initializeTracking();
+  if (isReportPage()) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', publishSummary, { once: true });
+    } else {
+      publishSummary();
+    }
+  } else {
+    initializeTracking();
+  }
 
   async function initializeTracking() {
     const config = await readTrackingConfig();
     const matchedRule = getMatchedTrackingRule(config);
-    if (!matchedRule) return;
+    if (matchedRule) startTracking(getSiteLabel(matchedRule));
+  }
 
-    startTracking(getSiteLabel(matchedRule));
+  function foreground() {
+    return !suspended && document.visibilityState === 'visible' && document.hasFocus();
   }
 
   function startTracking(siteLabel) {
     if (started) return;
-
-    window.addEventListener('focus', markActivity, true);
-    window.addEventListener('blur', flushVisit, true);
-    window.addEventListener('mousemove', markActivity, true);
-    window.addEventListener('keydown', markActivity, true);
-    window.addEventListener('scroll', markActivity, true);
-    window.addEventListener('pointerdown', markActivity, true);
-    document.addEventListener('visibilitychange', onVisibilityChange, true);
-    window.addEventListener('pagehide', finalizeVisit, true);
-    window.addEventListener('beforeunload', finalizeVisit, true);
-
-    setInterval(flushVisit, SETTINGS.heartbeatMs);
-    installSpaUrlWatcher();
-    startVisit(siteLabel);
-  }
-
-  async function startVisit(siteLabel) {
-    if (started) return;
     started = true;
+    const time = now();
+    const previous = takeHandoff(siteLabel, time);
+    beginVisit(siteLabel, time, previous?.id);
+    if (foreground()) activeSince = lastActivityAt = time;
+    persist();
 
-    const date = localDateKey(new Date());
-    const tabSession = readTabSession(siteLabel);
+    window.addEventListener('focus', syncFocus);
+    window.addEventListener('blur', pause);
+    for (const event of ['mousemove', 'keydown', 'wheel', 'pointerdown', 'touchmove']) {
+      window.addEventListener(event, markActivity, { capture: true, passive: true });
+    }
+    document.addEventListener('visibilitychange', syncFocus);
+    window.addEventListener('pagehide', hidePage);
+    window.addEventListener('pageshow', () => {
+      if (!suspended) return;
+      suspended = false;
+      currentVisit.closedAt = null;
+      dirty = true;
+      syncFocus();
+    });
+    setInterval(flushVisit, SETTINGS.heartbeatMs);
+  }
+
+  function beginVisit(site, time, id = createVisitId()) {
+    const openedAt = new Date(time);
     currentVisit = {
-      id: tabSession?.id || createVisitId(),
-      site: siteLabel,
-      host: page.host,
-      url: location.href,
-      title: document.title || '',
-      date,
-      openedAt: tabSession?.openedAt || new Date().toISOString(),
-      closedAt: null,
-      durationMs: tabSession?.durationMs || 0,
-      lastSeenAt: new Date().toISOString(),
+      id, site, host: page.host, date: localDateKey(openedAt),
+      openedAt: openedAt.toISOString(), closedAt: null, intervals: [],
     };
-    activeMs = currentVisit.durationMs;
-
-    const db = await readDb();
-    const day = ensureDay(db, currentVisit.date);
-    const site = ensureSite(day, currentVisit.site, page.host);
-    const storedVisit = findVisit(db, currentVisit.date, currentVisit.site, currentVisit.id);
-    if (storedVisit) {
-      const previousDuration = storedVisit.durationMs || 0;
-      Object.assign(storedVisit, currentVisit);
-      site.totalMs = Math.max(0, (site.totalMs || 0) + currentVisit.durationMs - previousDuration);
-    } else {
-      site.opens += 1;
-      site.visits.push(currentVisit);
-    }
-    saveTabSession();
-    await writeDb(db);
+    dirty = true;
   }
 
-  async function flushVisit() {
-    if (!currentVisit || finalized) return;
-
-    accrueVisibleTime();
-    currentVisit.durationMs = activeMs;
-    currentVisit.title = document.title || currentVisit.title;
-    currentVisit.url = location.href;
-    currentVisit.lastSeenAt = new Date().toISOString();
-    currentVisit.closedAt = null;
-    saveTabSession();
-
-    const db = await readDb();
-    const storedVisit = findVisit(db, currentVisit.date, currentVisit.site, currentVisit.id);
-    if (!storedVisit) return;
-
-    const previousDuration = storedVisit.durationMs || 0;
-    Object.assign(storedVisit, currentVisit);
-    const site = ensureSite(ensureDay(db, currentVisit.date), currentVisit.site, page.host);
-    site.totalMs = Math.max(0, (site.totalMs || 0) + currentVisit.durationMs - previousDuration);
-
-    await writeDb(db);
-  }
-
-  async function finalizeVisit() {
-    if (!currentVisit || finalized) return;
-    finalized = true;
-
-    accrueVisibleTime();
-    currentVisit.durationMs = activeMs;
-    currentVisit.closedAt = new Date().toISOString();
-    currentVisit.lastSeenAt = currentVisit.closedAt;
-    saveTabSession();
-
-    const db = await readDb();
-    const storedVisit = findVisit(db, currentVisit.date, currentVisit.site, currentVisit.id);
-    if (storedVisit) {
-      const previousDuration = storedVisit.durationMs || 0;
-      Object.assign(storedVisit, currentVisit);
-      const site = ensureSite(ensureDay(db, currentVisit.date), currentVisit.site, page.host);
-      site.totalMs = Math.max(0, (site.totalMs || 0) + currentVisit.durationMs - previousDuration);
-      await writeDb(db);
-    }
-  }
-
-  function readTabSession(siteLabel) {
+  // Only pass a logical session ID on navigation. A cloned live tab has no
+  // handoff. Each document writes its own record even if it resumes an ID.
+  function takeHandoff(site, time) {
     try {
-      const raw = sessionStorage.getItem(SETTINGS.tabSessionKey);
-      if (!raw) return null;
-
-      const value = JSON.parse(raw);
-      if (!value || typeof value !== 'object') return null;
-      if (value.site !== siteLabel) return null;
-      if (value.date !== localDateKey(new Date())) return null;
-      if (!value.id || !value.openedAt) return null;
-
-      const lastSeen = Date.parse(value.lastSeenAt || value.openedAt);
-      if (!Number.isFinite(lastSeen) || now() - lastSeen > SETTINGS.resumeWithinMs) return null;
-
-      return {
-        id: String(value.id),
-        site: String(value.site),
-        date: String(value.date),
-        openedAt: String(value.openedAt),
-        durationMs: Math.max(0, Number(value.durationMs) || 0),
-      };
-    } catch (_error) {
-      return null;
-    }
+      const saved = JSON.parse(sessionStorage.getItem(SETTINGS.tabSessionKey));
+      sessionStorage.removeItem(SETTINGS.tabSessionKey);
+      if (saved?.site === site && saved.date === localDateKey(new Date(time)) &&
+          typeof saved.id === 'string' && time >= saved.time && time - saved.time <= SETTINGS.resumeWithinMs) {
+        return saved;
+      }
+    } catch (_) { /* Storage may be disabled. */ }
+    return null;
   }
 
-  function saveTabSession() {
-    if (!currentVisit) return;
-
+  function hidePage() {
+    const time = now();
+    accrue(time);
+    activeSince = null;
+    suspended = true;
+    currentVisit.closedAt = new Date(time).toISOString();
+    dirty = true;
+    const { id, site, date } = currentVisit;
     try {
-      sessionStorage.setItem(
-        SETTINGS.tabSessionKey,
-        JSON.stringify({
-          id: currentVisit.id,
-          site: currentVisit.site,
-          date: currentVisit.date,
-          openedAt: currentVisit.openedAt,
-          durationMs: currentVisit.durationMs || activeMs || 0,
-          lastSeenAt: currentVisit.lastSeenAt || new Date().toISOString(),
-        }),
-      );
-    } catch (_error) {
-      // Browsers can block sessionStorage; tracking still works without reload merging.
+      sessionStorage.setItem(SETTINGS.tabSessionKey, JSON.stringify({ id, site, date, time }));
+    } catch (_) { /* A reload will start a separate session. */ }
+    return persist();
+  }
+
+  function pause() {
+    if (suspended) return pending;
+    accrue(now());
+    activeSince = null;
+    return persist();
+  }
+
+  function syncFocus() {
+    if (!foreground()) return pause();
+    if (activeSince === null) activeSince = lastActivityAt = now();
+    return persist();
+  }
+
+  function markActivity(event) {
+    if (!event.isTrusted || !foreground()) return;
+    const time = now();
+    // Close the old interval BEFORE updating the idle deadline.
+    if (activeSince === null || time > lastActivityAt + SETTINGS.idleAfterMs) {
+      accrue(time);
+      activeSince = time;
+    }
+    lastActivityAt = time;
+  }
+
+  function accrue(time) {
+    if (activeSince === null) return;
+    let start = activeSince;
+    const stop = Math.min(time, lastActivityAt + SETTINGS.idleAfterMs);
+    activeSince = time;
+    while (start < stop) {
+      const date = new Date(start);
+      if (currentVisit.date !== localDateKey(date)) {
+        currentVisit.closedAt = new Date(new Date(currentVisit.date + 'T00:00:00').setHours(24)).toISOString();
+        dirty = true;
+        persist();
+        beginVisit(currentVisit.site, start);
+      }
+      const end = Math.min(stop, date.setHours(24, 0, 0, 0));
+      const intervals = currentVisit.intervals;
+      const last = intervals.at(-1);
+      if (last && start <= last[1]) last[1] = Math.max(last[1], end);
+      else intervals.push([start, end]);
+      dirty = true;
+      start = end;
     }
   }
 
-  function onVisibilityChange() {
-    markActivity();
-    if (document.visibilityState === 'visible') {
-      visibleSince = now();
-    } else {
-      accrueVisibleTime();
-      visibleSince = null;
-      flushVisit();
-    }
+  function flushVisit() {
+    if (!currentVisit || suspended) return pending;
+    if (!foreground()) return pause();
+    if (activeSince === null) return syncFocus();
+    accrue(now());
+    return persist();
   }
 
-  function markActivity() {
-    lastActivityAt = now();
-  }
-
-  function accrueVisibleTime() {
-    if (document.visibilityState !== 'visible' || visibleSince === null) return;
-
-    const current = now();
-    const windowMs = current - visibleSince;
-    const idleMs = current - lastActivityAt;
-
-    if (idleMs <= SETTINGS.idleAfterMs) {
-      activeMs += windowMs;
-    } else {
-      const activeCutoff = Math.max(0, SETTINGS.idleAfterMs - (lastActivityAt - visibleSince));
-      activeMs += Math.min(windowMs, activeCutoff);
-    }
-
-    visibleSince = current;
-  }
-
-  function installSpaUrlWatcher() {
-    const originalPushState = history.pushState;
-    const originalReplaceState = history.replaceState;
-
-    history.pushState = function (...args) {
-      const result = originalPushState.apply(this, args);
-      onPotentialUrlChange();
-      return result;
-    };
-
-    history.replaceState = function (...args) {
-      const result = originalReplaceState.apply(this, args);
-      onPotentialUrlChange();
-      return result;
-    };
-
-    window.addEventListener('popstate', onPotentialUrlChange, true);
-  }
-
-  function onPotentialUrlChange() {
-    window.setTimeout(() => {
-      if (location.href === lastRecordedUrl) return;
-      lastRecordedUrl = location.href;
-      flushVisit();
-    }, 0);
+  // Never read-modify-write a shared history blob. Separate document keys
+  // prevent concurrent tabs (even across origins) from overwriting each other.
+  function persist() {
+    if (!dirty) return pending;
+    dirty = false;
+    const key = SETTINGS.visitPrefix + currentVisit.date + '.' + writerId;
+    const record = { ...currentVisit, intervals: currentVisit.intervals.map(pair => [...pair]),
+      lastSeenAt: new Date().toISOString() };
+    pending = pending.then(() => setValue(key, record)).catch(error => {
+      dirty = true;
+      console.error('Website Usage Tracker: save failed', error);
+    });
+    return pending;
   }
 
   function registerMenuCommands() {
@@ -317,12 +262,6 @@
     window.alert('Tracked sites saved. Reload any open tracked tabs to apply changes there.');
   }
 
-  function maybeOpenDashboardFromHash() {
-    if (location.hash === SETTINGS.dashboardHash) {
-      window.setTimeout(showDashboard, 250);
-    }
-  }
-
   async function showDashboard() {
     await flushVisit();
 
@@ -335,9 +274,7 @@
     const db = await readDb();
     const root = document.createElement('div');
     root.id = 'wut-dashboard';
-    root.attachShadow({ mode: 'open' });
-
-    const shadow = root.shadowRoot;
+    const shadow = root.attachShadow({ mode: 'closed' });
     shadow.innerHTML = `
       <style>
         :host {
@@ -545,9 +482,7 @@
     shadow.getElementById('export').addEventListener('click', exportJson);
     shadow.getElementById('reset-today').addEventListener('click', async () => {
       if (!window.confirm(`Reset usage data for ${dateSelect.value}?`)) return;
-      const latest = await readDb();
-      delete latest.days[dateSelect.value];
-      await writeDb(latest);
+      await resetUsage(dateSelect.value);
       root.remove();
       showDashboard();
     });
@@ -559,7 +494,7 @@
     const day = db.days[date] || { sites: {} };
     const sites = Object.values(day.sites || {}).sort((a, b) => (b.totalMs || 0) - (a.totalMs || 0));
     const totalSessions = sites.reduce((sum, site) => sum + (site.opens || 0), 0);
-    const totalMs = sites.reduce((sum, site) => sum + (site.totalMs || 0), 0);
+    const totalMs = day.totalMs || 0;
 
     container.innerHTML = `
       <section class="summary">
@@ -567,6 +502,7 @@
         <div class="metric"><strong>${totalSessions}</strong><span>Total sessions</span></div>
         <div class="metric"><strong>${formatDuration(totalMs)}</strong><span>Total active time</span></div>
       </section>
+      ${day.hasLegacy ? '<p class="muted">Includes older totals recorded without overlap detection.</p>' : ''}
       ${
         sites.length
           ? `<table>
@@ -633,7 +569,7 @@
 
   async function resetAllData() {
     if (!window.confirm('Reset all website usage data?')) return;
-    await deleteValue(SETTINGS.storageKey);
+    await resetUsage();
   }
 
   async function readTrackingConfig() {
@@ -739,42 +675,133 @@
     return host === pattern || host.endsWith(`.${pattern}`);
   }
 
-  async function readDb() {
-    const fallback = { version: 1, days: {} };
-    const value = await getValue(SETTINGS.storageKey, fallback);
-    if (!value || typeof value !== 'object') return fallback;
-    if (!value.days || typeof value.days !== 'object') value.days = {};
-    return value;
-  }
-
-  async function writeDb(db) {
-    db.updatedAt = new Date().toISOString();
-    await setValue(SETTINGS.storageKey, db);
-  }
-
-  function ensureDay(db, date) {
-    if (!db.days[date]) db.days[date] = { sites: {} };
-    if (!db.days[date].sites) db.days[date].sites = {};
-    return db.days[date];
-  }
-
-  function ensureSite(day, label, host) {
-    if (!day.sites[label]) {
-      day.sites[label] = {
-        label,
-        host,
-        opens: 0,
-        totalMs: 0,
-        visits: [],
-      };
+  function unionMs(intervals) {
+    let total = 0;
+    let through = 0;
+    for (const [start, end] of intervals.slice().sort((a, b) => a[0] - b[0])) {
+      total += Math.max(0, end - Math.max(through, start));
+      through = Math.max(through, end);
     }
-    return day.sites[label];
+    return total;
   }
 
-  function findVisit(db, date, siteLabel, id) {
-    const site = db.days?.[date]?.sites?.[siteLabel];
-    if (!site) return null;
-    return site.visits.find((visit) => visit.id === id) || null;
+  async function listKeys() {
+    if (typeof GM_listValues === 'function') return GM_listValues();
+    if (typeof GM !== 'undefined' && GM.listValues) return GM.listValues();
+    throw new Error('Website Usage Tracker requires GM.listValues');
+  }
+
+  async function readLegacy() {
+    return (await getValue(SETTINGS.storageKey, null)) || { version: 1, days: {} };
+  }
+
+  async function readDb(onlyDate) {
+    const [legacy, keys, resets] = await Promise.all([
+      readLegacy(), listKeys(), getValue(SETTINGS.resetKey, {}),
+    ]);
+    const db = { version: 2, days: {}, updatedAt: legacy.updatedAt };
+    // v1 has durations only. Keep those numbers as a separate baseline.
+    for (const [date, old] of Object.entries(legacy.days)) {
+      if (onlyDate && date !== onlyDate) continue;
+      const sites = old.sites || {};
+      for (const site of Object.values(sites)) site.legacyMs = site.totalMs || 0;
+      db.days[date] = { sites, hasLegacy: Object.keys(sites).length > 0 };
+    }
+    const prefix = SETTINGS.visitPrefix + (onlyDate ? onlyDate + '.' : '');
+    const records = keys.filter(key => key.startsWith(prefix));
+    // Limit concurrent extension requests on long histories.
+    for (let i = 0; i < records.length; i += 32) {
+      const batch = await Promise.all(records.slice(i, i + 32).map(key => getValue(key, null)));
+      for (const record of batch) {
+        if (!record) continue;
+        const { date, site: label, host, lastSeenAt } = record;
+        const cutoff = Math.max(resets.all || 0, resets[date] || 0);
+        if (Date.parse(lastSeenAt) <= cutoff) continue;
+        const day = db.days[date] ||= { sites: {}, hasLegacy: false };
+        if (!Object.hasOwn(day.sites, label)) {
+          Object.defineProperty(day.sites, label, {
+            value: { label, host, opens: 0, visits: [], legacyMs: 0 }, enumerable: true,
+          });
+        }
+        const site = day.sites[label];
+        const intervals = record.intervals.filter(([, end]) => end > cutoff)
+          .map(([start, end]) => [Math.max(start, cutoff), end]);
+        const visit = site.visits.find(item => item.id === record.id && item.intervals);
+        if (visit) {
+          visit.intervals.push(...intervals);
+          if (record.openedAt < visit.openedAt) visit.openedAt = record.openedAt;
+          if (lastSeenAt >= visit.lastSeenAt) {
+            visit.lastSeenAt = lastSeenAt;
+            visit.closedAt = record.closedAt;
+          }
+        } else {
+          site.visits.push({ ...record, intervals });
+          site.opens++;
+        }
+        if (!db.updatedAt || lastSeenAt > db.updatedAt) db.updatedAt = lastSeenAt;
+      }
+    }
+
+    for (const day of Object.values(db.days)) {
+      const all = [];
+      let legacyMs = 0;
+      for (const site of Object.values(day.sites)) {
+        const intervals = [];
+        for (const visit of site.visits) {
+          if (!visit.intervals) continue;
+          visit.intervals.sort((a, b) => a[0] - b[0]);
+          visit.durationMs = unionMs(visit.intervals);
+          intervals.push(...visit.intervals);
+        }
+        site.totalMs = site.legacyMs + unionMs(intervals);
+        legacyMs += site.legacyMs;
+        all.push(...intervals);
+      }
+      day.totalMs = legacyMs + unionMs(all);
+    }
+    return db;
+  }
+
+  async function resetUsage(date) {
+    const cutoff = now();
+    const resets = date ? await getValue(SETTINGS.resetKey, {}) : {};
+    resets[date || 'all'] = cutoff;
+    // An already-open tab can write again. Ignore its pre-reset intervals.
+    await setValue(SETTINGS.resetKey, resets);
+    if (date) {
+      const legacy = await readLegacy();
+      delete legacy.days[date];
+      await setValue(SETTINGS.storageKey, legacy);
+    } else {
+      await deleteValue(SETTINGS.storageKey);
+    }
+    const prefix = SETTINGS.visitPrefix + (date ? date + '.' : '');
+    for (const key of await listKeys()) {
+      if (!key.startsWith(prefix)) continue;
+      const record = await getValue(key, null);
+      if (record && Date.parse(record.lastSeenAt) <= cutoff) await deleteValue(key);
+    }
+  }
+
+  function isReportPage() {
+    return location.protocol === 'http:' && page.host === '127.0.0.1' &&
+      /^\/website-usage\/[A-Za-z0-9_-]{43}$/.test(location.pathname);
+  }
+
+  async function publishSummary() {
+    const target = document.getElementById('website-usage-summary');
+    const date = target?.dataset.day;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return;
+    const config = await readTrackingConfig();
+    const db = await readDb(date);
+    const day = db.days[date];
+    const sites = Object.values(day?.sites || {}).map(({ label, opens, totalMs }) =>
+      ({ site: label, sessions: opens, activeMs: totalMs }));
+    target.textContent = JSON.stringify({
+      version: 2, day: date, sites, activeMs: day?.totalMs || 0, hasLegacy: !!day?.hasLegacy,
+      sessions: sites.reduce((sum, row) => sum + row.sessions, 0),
+      labels: config.rules.map(rule => rule.label || rule.pattern).filter(label => /^[\w .()-]+$/.test(label)),
+    });
   }
 
   function getSiteLabel(rule) {
@@ -806,7 +833,7 @@
     const hours = Math.floor(seconds / 3600);
     const minutes = Math.floor((seconds % 3600) / 60);
     const secs = seconds % 60;
-    if (hours) return `${hours}h ${minutes}m`;
+    if (hours) return `${hours}h ${minutes}m ${secs}s`;
     if (minutes) return `${minutes}m ${secs}s`;
     return `${secs}s`;
   }
@@ -835,19 +862,18 @@
   async function getValue(key, defaultValue) {
     if (typeof GM_getValue === 'function') return GM_getValue(key, defaultValue);
     if (typeof GM !== 'undefined' && typeof GM.getValue === 'function') return GM.getValue(key, defaultValue);
-    const raw = localStorage.getItem(key);
-    return raw ? JSON.parse(raw) : defaultValue;
+    throw new Error('Userscript storage unavailable');
   }
 
   async function setValue(key, value) {
     if (typeof GM_setValue === 'function') return GM_setValue(key, value);
     if (typeof GM !== 'undefined' && typeof GM.setValue === 'function') return GM.setValue(key, value);
-    localStorage.setItem(key, JSON.stringify(value));
+    throw new Error('Userscript storage unavailable');
   }
 
   async function deleteValue(key) {
     if (typeof GM_deleteValue === 'function') return GM_deleteValue(key);
     if (typeof GM !== 'undefined' && typeof GM.deleteValue === 'function') return GM.deleteValue(key);
-    localStorage.removeItem(key);
+    throw new Error('Userscript storage unavailable');
   }
 })();

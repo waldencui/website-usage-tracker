@@ -7,14 +7,14 @@ It tracks:
 - how many distinct tab sessions a tracked website had
 - the timestamp for each session start
 - active time for each session
-- total active time per tracked website per day
+- daily active time per website and across all tracked websites, with overlaps counted once
 
 ## Install
 
 1. Open your userscript manager.
-2. Create a new userscript.
+2. Open the existing Website Usage Tracker entry to upgrade in place, or create a script for the first install.
 3. Paste in `website-usage-tracker.user.js`.
-4. Save the userscript.
+4. Save the userscript and reload any already-open tracked tabs.
 
 ## Configure Sites
 
@@ -45,10 +45,72 @@ Use your userscript manager menu on any page:
 - `Export website usage JSON`
 - `Reset website usage data`
 
-The stats are stored locally in the userscript manager's storage under `websiteUsageTracker.v1`.
+Version 2 stores active intervals separately for each document and local date
+under `websiteUsageTracker.visit.v2.*` in the userscript manager. Separate
+writes keep simultaneous tabs from replacing each other's records. New
+visits store the hostname and label and omit full URLs and titles. The
+interactive dashboard opens from the menu only.
+
+Earlier `websiteUsageTracker.v1` history is preserved, including any page
+details already saved. Full JSON exports include this history. Older records
+have durations without the underlying intervals, so the tracker adds their
+original totals as a baseline and marks affected days.
 
 ## Timing Behavior
 
-Time is counted while the page is visible. If the page has no activity for five minutes, it stops adding active time until activity resumes. The current session is saved every 15 seconds and when the page is hidden or closed.
+Only the visible, focused top-level page earns time. After five minutes
+without input the clock stops until activity resumes. Opening an inactive
+tab still creates a session, which can have zero active time. The tracker
+saves changes every 15 seconds and on blur, hide and page exit. An abrupt
+browser shutdown can lose time since the last save.
 
-Reloads in the same tab are merged into the same session when the page comes back within two minutes. This avoids counting single-page-app project switches or other full-tab refreshes as separate opens.
+Reloads within two minutes can resume a same-origin session via session
+storage. Returning via browser history resumes measurement. Active time
+crossing local midnight is split between the two dates.
+
+The tracker merges active intervals within each session, across sessions
+for each site, and across all sites for the day. For example, two one-minute
+visits to one site with 30 seconds in common give 90 seconds for that site.
+Another site with 60 seconds of usage overlapping the first by 30 seconds
+brings the daily total to 120 seconds. Session counts still reflect the
+individual visits.
+
+## Optional nightly wiki report on macOS
+
+`python3 -B nightly.py --preview` reads the installed userscript in Firefox and
+prints a summary. Omit `--preview` to update the local daily log. This needs
+Python 3.10+ and a JSON array of dashboard labels in
+`~/.config/website-usage-tracker/sites.json`, for example `["Example", "News"]`.
+Update this list if you rename or change tracked sites. Use simple explicit
+labels for wildcard or URL rules. The helper checks the configured labels
+before reporting zero activity. A mismatch stops collection.
+
+The helper serves a temporary page on 127.0.0.1 at a random one-time URL.
+Version 2 supplies a structured summary for the requested date with labels,
+session counts, millisecond totals and a flag for older records. The helper
+uses the combined total directly and rounds only for display. No visit
+details are sent. With `--manual`, open the printed link in Firefox within
+90 seconds.
+
+The wiki lives at `~/personal-wiki`. New logs use `templates/daily.md`.
+The helper replaces only the marked website usage block in
+`daily/YYYY/MM/YYYY-MM-DD.md`. It does not commit or push.
+
+### Local schedule
+
+The Mac's `local.website-usage-tracker.nightly` LaunchAgent runs
+`nightly.py --scheduled` daily at 22:00 local time. The ChatGPT desktop
+automation named **Nightly Firefox usage** runs the same command and reports
+the result. The command reuses the most recent nightly snapshot, collecting
+it if missing. Keep the Mac awake and logged in with ChatGPT running for
+on-time delivery. A delayed capture shows its actual time. The report is a
+snapshot, so later activity is excluded.
+
+To pause both parts, pause **Nightly Firefox usage** in ChatGPT and run
+`launchctl bootout "gui/$(id -u)/local.website-usage-tracker.nightly"`.
+To keep the Mac job off after login, move its plist out of
+`~/Library/LaunchAgents/`. To resume, restore the plist, run
+`launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.website-usage-tracker.nightly.plist"`
+if unloaded and resume the ChatGPT automation.
+
+Run the tests with `node --test tracker.test.js` and `python3 -B -m unittest -v`.

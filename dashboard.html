@@ -1,0 +1,28 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Firefox usage report</title>
+<link rel="icon" href="data:,">
+<style>body { font: 18px system-ui; margin: 10vh auto; max-width: 36em; color-scheme: light dark }</style>
+<p>Reading Website Usage Tracker…</p>
+<div hidden id="website-usage-summary" data-day="__DAY__"></div>
+<script>
+  const statusLine = document.querySelector('p');
+  const source = document.getElementById('website-usage-summary');
+  const deadline = Date.now() + 30000;
+  async function capture() {
+    while (!source.textContent && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    }
+    if (!source.textContent) throw Error('Tracker unavailable');
+    const response = await fetch(location.pathname, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: source.textContent
+    });
+    source.remove();
+    if (!response.ok) throw Error('Snapshot rejected');
+    statusLine.textContent = 'Usage summary collected. You can close this tab.';
+    window.close();
+  }
+  capture().catch(() => {
+    statusLine.textContent = 'Could not collect the usage summary. Check Greasemonkey and Website Usage Tracker v2.';
+  });
+</script>
