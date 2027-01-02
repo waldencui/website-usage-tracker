@@ -56,11 +56,24 @@ original totals as a baseline and marks affected days.
 
 ## Timing Behavior
 
-Only the visible, focused top-level page earns time. After five minutes
-without input the clock stops until activity resumes. Opening an inactive
-tab still creates a session, which can have zero active time. The tracker
-saves changes every 15 seconds and on blur, hide and page exit. An abrupt
-browser shutdown can lose time since the last save.
+Only the visible, focused top-level page earns time. Switching tabs pauses
+the clock. Returning to the same tab resumes the session. Opening an inactive
+tab still creates a session, which can have zero active time.
+
+After five minutes without input, the clock stops unless an on-screen HTML
+video is playing. Playback keeps the clock running even without mouse or
+keyboard input. This includes muted and autoplay videos. When playback
+pauses, stalls or ends, the playback allowance expires within two seconds.
+The usual five-minute allowance from the last input or focus still applies.
+
+Embedded players work when the userscript runs inside the player frame too.
+The script exchanges fixed messages between parent and child frames to enable
+playback detection and signal playback. These messages are visible to page
+scripts and contain no URLs, site rules or usage records. Only the top-level
+page records time.
+
+The tracker saves changes every 15 seconds and on blur, hide and page exit.
+An abrupt browser shutdown can lose time since the last save.
 
 Reloads within two minutes can resume a same-origin session via session
 storage. Returning via browser history resumes measurement. Active time

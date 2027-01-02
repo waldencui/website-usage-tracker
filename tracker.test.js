@@ -27,11 +27,16 @@ function browser(initial = start) {
     const handlers = {};
     const listen = (name, fn) => { handlers[name] = fn; };
     const target = { dataset: { day: date } };
+    const frames = [];
     const doc = {
       title: 'secret title', visibilityState: 'visible', hasFocus: () => focus,
+      querySelectorAll: selector => selector === 'iframe' ? frames : [],
       addEventListener: listen, readyState: 'complete', getElementById: () => target,
     };
-    const win = { addEventListener: listen, self: {} };
+    const win = {
+      addEventListener: listen, removeEventListener: name => delete handlers[name],
+      self: {}, innerWidth: 1280, innerHeight: 720,
+    };
     if (!frame) win.top = win.self;
     const session = {
       getItem: key => storage.get(key) || null,
@@ -44,14 +49,14 @@ function browser(initial = start) {
       fn => listen('heartbeat', fn), session,
     );
     return {
-      ...win.inspect, storage, target, handlers, win,
-      async fire(event) {
+      ...win.inspect, storage, target, handlers, win, frames,
+      async fire(event, details = {}) {
         if (event === 'focus' || event === 'blur') focus = event === 'focus';
         if (event === 'hidden' || event === 'visible') {
           doc.visibilityState = event;
           event = 'visibilitychange';
         }
-        await handlers[event]({ isTrusted: true, persisted: true });
+        await handlers[event]({ isTrusted: true, persisted: true, ...details });
         await tick();
       },
       async day(key = date) { return (await win.inspect.readDb()).days[key]; },
@@ -124,6 +129,94 @@ test('idle is capped across heartbeats and activity does not retroactively fill 
   b.advance(10);
   await a.fire('hidden');
   assert.equal((await a.day()).totalMs, 310000);
+});
+
+function player(overrides = {}) {
+  return {
+    localName: 'video', paused: false, ended: false, seeking: false, playbackRate: 1, readyState: 4,
+    getBoundingClientRect: () => ({ left: 0, top: 0, right: 640, bottom: 360, width: 640, height: 360 }),
+    ...overrides,
+  };
+}
+
+test('an hour of visible video counts across a tab switch, excluding the time away', async () => {
+  const b = browser(), a = b.tab(), target = player();
+  await tick();
+  async function play(seconds) {
+    for (let n = 0; n < seconds; n++) {
+      a.handlers.timeupdate({ isTrusted: true, target });
+      b.advance(1);
+      if (n % 15 === 14) await a.fire('heartbeat');
+    }
+  }
+  await play(1800);
+  await a.fire('blur');
+  await play(300);
+  await a.fire('hidden');
+  await play(300);
+  await a.fire('visible');
+  await a.fire('focus');
+  await play(1800);
+  const site = (await a.day()).sites.HN;
+  assert.equal(site.opens, 1);
+  assert.equal(site.totalMs, 3600000);
+  assert.deepEqual(site.visits[0].intervals, [[start, start + 1800000], [start + 2400000, start + 4200000]]);
+});
+
+test('late playback leaves idle gaps intact and stops promptly without progress', async () => {
+  const b = browser(), a = b.tab(), target = player();
+  await tick();
+  b.advance(600);
+  await a.fire('playing', { target });
+  for (let n = 0; n < 10; n++) {
+    b.advance(1);
+    await a.fire('timeupdate', { target });
+  }
+  for (const props of [{ paused: true }, { ended: true }, { seeking: true }, { readyState: 2 },
+    { playbackRate: 0 }, { localName: 'audio' }, { checkVisibility: () => false },
+    { getBoundingClientRect: () => ({ ...target.getBoundingClientRect(), top: 800, bottom: 1160 }) }]) {
+    b.advance(10);
+    await a.fire('timeupdate', { target: player(props) });
+  }
+  await a.fire('timeupdate', { target, isTrusted: false });
+  b.advance(600);
+  await a.fire('heartbeat');
+  assert.deepEqual((await a.day()).sites.HN.visits[0].intervals, [
+    [start, start + 300000], [start + 600000, start + 612000],
+  ]);
+  await a.fire('keydown');
+  await a.fire('playing', { target });
+  b.advance(400);
+  await a.fire('heartbeat');
+  assert.equal((await a.day()).totalMs, 612000);
+});
+
+test('only a visible child frame can relay playback to its tracked parent', async () => {
+  const b = browser(), a = b.tab(), child = b.tab('player.test', { frame: true });
+  await tick();
+  const frame = player({ localName: 'iframe', contentWindow: child.win });
+  a.frames.push(frame);
+  child.win.postMessage = data => child.handlers.message({ source: a.win, data });
+  let message;
+  child.win.parent = a.win;
+  a.win.postMessage = data => {
+    message = data;
+    a.handlers.message({ source: child.win, data });
+  };
+  assert.equal(child.handlers.timeupdate, undefined);
+  await a.fire('load', { target: frame });
+  b.advance(400);
+  await child.fire('timeupdate', { target: player() });
+  b.advance(10);
+  frame.checkVisibility = () => false;
+  await child.fire('timeupdate', { target: player() });
+  b.advance(10);
+  frame.checkVisibility = () => true;
+  await a.fire('message', { source: {}, data: message });
+  b.advance(10);
+  await a.fire('heartbeat');
+  assert.equal((await a.day()).totalMs, 302000);
+  assert.equal(child.handlers.heartbeat, undefined);
 });
 
 test('focus, visibility, back/forward cache, and partial heartbeat intervals', async () => {

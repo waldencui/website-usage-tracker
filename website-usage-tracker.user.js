@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Website Usage Tracker
 // @namespace    local.website-usage-tracker
-// @version      2.0.1
+// @version      2.1.0
 // @description  Track daily sessions, opening times, per-session duration, and total time for configured websites.
 // @author       local
 // @match        *://*/*
@@ -27,6 +27,7 @@
     tabSessionKey: 'websiteUsageTracker.handoff.v2',
     heartbeatMs: 15_000,
     idleAfterMs: 5 * 60_000,
+    playbackGraceMs: 2_000,
     resumeWithinMs: 2 * 60_000,
     visitPrefix: 'websiteUsageTracker.visit.v2.',
     resetKey: 'websiteUsageTracker.resets.v2',
@@ -43,13 +44,24 @@
     rules: [],
   };
 
-  if (window.top !== window.self) return;
+  // Frames only relay video activity when their parent requests it. They
+  // never read the tracking configuration, create visits or write storage.
+  const watchMessage = 'websiteUsageTracker.watchVideo.v1';
+  const playbackMessage = 'websiteUsageTracker.videoPlaying.v1';
+  if (window.top !== window.self) {
+    window.addEventListener('message', function enable(event) {
+      if (event.source !== window.parent || event.data !== watchMessage) return;
+      window.removeEventListener('message', enable);
+      watchVideos(() => window.parent.postMessage(playbackMessage, '*'));
+    });
+    return;
+  }
 
   let currentVisit = null;
   let started = false;
   let suspended = false;
   let activeSince = null;
-  let lastActivityAt = 0;
+  let activeUntil = 0;
   let pending = Promise.resolve();
   const writerId = createVisitId();
   let dirty = false;
@@ -81,14 +93,19 @@
     const time = now();
     const previous = takeHandoff(siteLabel, time);
     beginVisit(siteLabel, time, previous?.id);
-    if (foreground()) activeSince = lastActivityAt = time;
+    if (foreground()) markActiveFor(SETTINGS.idleAfterMs);
     persist();
 
     window.addEventListener('focus', syncFocus);
     window.addEventListener('blur', pause);
-    for (const event of ['mousemove', 'keydown', 'wheel', 'pointerdown', 'touchmove']) {
-      window.addEventListener(event, markActivity, { capture: true, passive: true });
+    for (const type of ['mousemove', 'keydown', 'wheel', 'pointerdown', 'touchmove']) {
+      window.addEventListener(type, event => {
+        if (event.isTrusted && foreground()) markActiveFor(SETTINGS.idleAfterMs);
+      }, { capture: true, passive: true });
     }
+    watchVideos(() => {
+      if (foreground()) markActiveFor(SETTINGS.playbackGraceMs);
+    });
     document.addEventListener('visibilitychange', syncFocus);
     window.addEventListener('pagehide', hidePage);
     window.addEventListener('pageshow', () => {
@@ -99,6 +116,53 @@
       syncFocus();
     });
     setInterval(flushVisit, SETTINGS.heartbeatMs);
+  }
+
+  function onScreen(element) {
+    if (element.checkVisibility && !element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) {
+      return false;
+    }
+    const rect = element.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0 && rect.right > 0 && rect.bottom > 0 &&
+      rect.left < window.innerWidth && rect.top < window.innerHeight;
+  }
+
+  function watchVideos(onPlayback) {
+    // Media events don't bubble. Capture also covers players added later.
+    // Require fresh playback signals so a stalled or removed player can't
+    // keep the clock running. No media URLs or user data cross frames.
+    let lastSignal = -Infinity;
+    function signal(element) {
+      const time = now();
+      if (document.visibilityState !== 'visible' || time - lastSignal < SETTINGS.playbackGraceMs / 2 ||
+          !onScreen(element)) return;
+      lastSignal = time;
+      onPlayback();
+    }
+    function playback(event) {
+      const video = event.target;
+      if (event.isTrusted && video.localName === 'video' && !video.paused && !video.ended &&
+          !video.seeking && video.playbackRate !== 0 && video.readyState >= 3) {
+        signal(video);
+      }
+    }
+    document.addEventListener('playing', playback, true);
+    document.addEventListener('timeupdate', playback, true);
+
+    // Walk frame boundaries one at a time, checking visibility at each one.
+    window.addEventListener('message', event => {
+      if (event.data !== playbackMessage || !event.source) return;
+      for (const frame of document.querySelectorAll('iframe')) {
+        if (frame.contentWindow === event.source) return signal(frame);
+      }
+    });
+    function enableFrame(frame) {
+      frame.contentWindow?.postMessage(watchMessage, '*');
+    }
+    document.addEventListener('load', event => {
+      if (event.target.localName === 'iframe') enableFrame(event.target);
+    }, true);
+    for (const frame of document.querySelectorAll('iframe')) enableFrame(frame);
   }
 
   function beginVisit(site, time, id = createVisitId()) {
@@ -147,25 +211,27 @@
 
   function syncFocus() {
     if (!foreground()) return pause();
-    if (activeSince === null) activeSince = lastActivityAt = now();
+    if (activeSince === null) markActiveFor(SETTINGS.idleAfterMs);
     return persist();
   }
 
-  function markActivity(event) {
-    if (!event.isTrusted || !foreground()) return;
+  function markActiveFor(duration) {
     const time = now();
-    // Close the old interval BEFORE updating the idle deadline.
-    if (activeSince === null || time > lastActivityAt + SETTINGS.idleAfterMs) {
+    if (activeSince === null || time > activeUntil) {
+      // Close the old interval before extending the deadline. Playback
+      // starting after an idle spell must not fill in the gap.
       accrue(time);
       activeSince = time;
+      activeUntil = time + duration;
+    } else {
+      activeUntil = Math.max(activeUntil, time + duration);
     }
-    lastActivityAt = time;
   }
 
   function accrue(time) {
     if (activeSince === null) return;
     let start = activeSince;
-    const stop = Math.min(time, lastActivityAt + SETTINGS.idleAfterMs);
+    const stop = Math.min(time, activeUntil);
     activeSince = time;
     while (start < stop) {
       const date = new Date(start);
